@@ -1,0 +1,66 @@
+{
+  "models": {
+    "opus": {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "max_tokens": 4096,
+      "thinking": "adaptive",
+      "effort": "medium",
+      "fallback": "default"
+    },
+    "sonnet": {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-5",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "max_tokens": 4096,
+      "thinking": "adaptive",
+      "effort": "medium",
+      "fallback": "default"
+    },
+    "haiku": {
+      "provider": "anthropic",
+      "model": "claude-haiku-5-5",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "max_tokens": 4096,
+      "thinking": "adaptive",
+      "effort": "medium",
+      "fallback": false
+    },
+    "third_party_anthropic": {
+      "provider": "anthropic",
+      "model": "REPLACE_WITH_PLATFORM_MODEL_ID",
+      "base_url": "https://anthropic-gateway.example.invalid",
+      "api_key_env": "THIRD_PARTY_ANTHROPIC_API_KEY",
+      "max_tokens": 4096,
+      "fallback": false
+    },
+    "third_party_claude": {
+      "provider": "openai_compatible",
+      "model": "REPLACE_WITH_PLATFORM_CLAUDE_MODEL_ID",
+      "base_url": "https://openai-gateway.example.invalid/v1",
+      "api_key_env": "THIRD_PARTY_OPENAI_API_KEY",
+      "max_tokens": 4096,
+      "token_limit_field": "max_tokens"
+    },
+    "third_party_gpt": {
+      "provider": "openai_compatible",
+      "model": "REPLACE_WITH_PLATFORM_GPT_MODEL_ID",
+      "base_url": "https://openai-gateway.example.invalid/v1",
+      "api_key_env": "THIRD_PARTY_OPENAI_API_KEY",
+      "max_tokens": 4096,
+      "token_limit_field": "max_tokens"
+    },
+    "local_hf": {
+      "provider": "local",
+      "model": "/absolute/path/to/your/local-hf-model",
+      "max_tokens": 128,
+      "device": "cpu",
+      "dtype": "float32"
+    },
+    "mock": {
+      "provider": "mock",
+      "model": "mock-first-option"
+    }
+  }
+}

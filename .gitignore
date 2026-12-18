@@ -1,1 +1,33 @@
 .DS_Store
+.idea/
+.vscode/
+
+# Credentials (keep the safe template)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python environments, caches and build artifacts
+.venv/
+.venv-*/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Local weights/caches and new experiment outputs; retain published datasets
+.cache/
+.huggingface/
+/local_models/
+/outputs/
+/runs/
+*.log
