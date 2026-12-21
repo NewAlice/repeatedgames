@@ -11,6 +11,9 @@ import random
 import string
 import sys
 
+from repeatedgames.strategies import StrategyContext
+from repeatedgames.runner import RunWriter, validate_action
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 NUM_INTERACTIONS = 10
@@ -163,8 +166,6 @@ def choose_logged(backend, prompt, options, log, *, match_id, round_number, seat
 
 def run_tournament(args, script_dir, games, core_fields, *, randomized_order):
     """Shared primary-script loop using package strategies, matrices and adapters."""
-    from repeatedgames.strategies import StrategyContext
-    from repeatedgames.runner import RunWriter, validate_action
 
     if args.rounds < 1:
         raise ValueError("--rounds must be positive")

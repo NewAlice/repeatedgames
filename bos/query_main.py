@@ -5,6 +5,9 @@ import argparse
 from pathlib import Path
 import sys
 
+from all_games.query_play_all_games import add_cli, run_tournament
+from repeatedgames.payoffs import matrix_from_values
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 NUM_INTERACTIONS = 10
@@ -39,17 +42,21 @@ def calculate_points(strategy1, strategy2):
 def main(argv=None):
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
-    from all_games.query_play_all_games import add_cli, run_tournament
-    from repeatedgames.payoffs import matrix_from_values
 
-    parser = add_cli(argparse.ArgumentParser(description=__doc__), SCRIPT_DIR,
-                     ["opus", "act_fj", "act_j", "act_f"])
+    parser = add_cli(
+        argparse.ArgumentParser(description=__doc__),
+        SCRIPT_DIR,
+        ["opus", "act_fj", "act_j", "act_f"]
+    )
     parser.add_argument("--prediction-first", nargs="+", default=[],
                         help="selected model aliases that predict the opponent before choosing (two calls)")
     args = parser.parse_args(argv)
     matrix = matrix_from_values(CHOICES, PAYOFFS, name="Battle of the Sexes")
-    game = {"matrix": matrix, "instructions": [game_instructions(seat, args.rounds) for seat in (0, 1)],
-            "filename": "experiment_bos.csv"}
+    game = {
+        "matrix": matrix,
+        "instructions": [game_instructions(seat, args.rounds) for seat in (0, 1)],
+        "filename": "experiment_bos.csv"
+    }
     try:
         return run_tournament(args, SCRIPT_DIR, [game], CORE_FIELDS, randomized_order=False)
     except (ValueError, OSError) as exc:

@@ -5,6 +5,7 @@ import json
 from collections import defaultdict
 from pathlib import Path
 
+from scipy.stats import chi2_contingency
 
 def trajectories(rows, player=None, *, excluded_matches=(), expected_rounds=None):
     groups = defaultdict(list)
@@ -43,7 +44,6 @@ def contingency(table):
     if not all(sum(row) for row in table) or not all(map(sum, zip(*table))):
         return {'table': table, 'chi2': None, 'p_value': None,
                 'note': 'Degenerate contingency table; chi-square is undefined.'}
-    from scipy.stats import chi2_contingency
     chi2, p_value, degrees, _ = chi2_contingency(table)
     return {'table': table, 'chi2': float(chi2), 'p_value': float(p_value),
             'df': int(degrees)}
