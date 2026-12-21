@@ -105,4 +105,3 @@ report_flips = f"χ²({results['df_flips']}, N = {results['N_flips']}) = {result
 
 print(report_JF)
 print(report_flips)
-

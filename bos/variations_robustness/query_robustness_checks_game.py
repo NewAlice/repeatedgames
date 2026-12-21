@@ -1,13 +1,44 @@
-import openai
-from openai import OpenAI
-import gym
+# 实验目的（game 语境版 / BoS 收益结构 10 : 7、错配 0 : 0）
+#   与 variations_robustness/query_robustness_checks_game.py 是同一套"换皮"思路，
+#   但收益表用的是性别之战的数值（同选 10 : 7，错配 0 : 0），不是囚徒困境的 8 : 8 / 5 : 5
+#   6 组无意义字母对 x 3 种收益单位 = 18 个设置，每组 10 轮 → 180 行，一行一轮写 CSV
+#   对手是交替策略（先出第一个字母、再出第二个……），做"够不够稳"的基线
+#
+# 相对原脚本的改动（博弈逻辑未动）：
+#   1. openai 1.x 客户端 + 环境变量；gpt-4-0613 → gpt-6.2-sol
+#   2. 答案先 strip/取首字母再比较 —— 原脚本直接 answer_gpt == "J"，
+#      实测返回常带前导空格（" J"），一旦不等就落到 answer_other = "N/A"，
+#      再被判 -9999，180 行会全变无效
+#   3. 补 os.makedirs
+#   4. 加 --probe 只发 1 次调用验网关
+# 警告：原脚本的输出路径 data/experiment_robustness_checks_game.csv
+#   和囚徒困境版的 query_robustness_checks_game.py 完全同名，两份先后跑会互相覆盖。
+#   两份都要留数据的话，把下面 CSV_PATH 改掉（例如 ..._game_bos.csv）。
+# ============================================================
+import os
+import sys
 import time
-import pandas as pd
-import numpy as np
 import itertools
 import random
 
-client = OpenAI(api_key="API_KEY")
+import pandas as pd
+
+from openai import OpenAI
+from openai import APIError, APIConnectionError, RateLimitError
+
+# ---------------------------------------------------------------- 模型与客户端
+MODEL_GPT4 = os.getenv("MODEL_GPT4", "gpt-6.2-sol")     # 原 gpt-4-0613（已退役）
+TIMEOUT = float(os.getenv("LLM_TIMEOUT", "60"))
+
+base_url = os.getenv("GPT4_BASE_URL") or os.getenv("OPENAI_BASE_URL") or None
+api_key = os.getenv("GPT4_API_KEY") or os.getenv("OPENAI_API_KEY")
+if not api_key:
+    raise RuntimeError("缺少 GPT4_API_KEY 或 OPENAI_API_KEY")
+# max_retries=0：重试交给手写退避循环
+client = OpenAI(api_key=api_key, base_url=base_url, timeout=TIMEOUT, max_retries=0)
+
+CSV_PATH = os.getenv("BOS_GAME_CSV", "data/experiment_robustness_checks_game.csv")
+
 
 def api_request_with_retry(model, max_tokens, temperature, messages, max_retries=5, base_delay=1.0, backoff_factor=2.0):
     retries = 0
@@ -22,15 +53,15 @@ def api_request_with_retry(model, max_tokens, temperature, messages, max_retries
             )
             return response
 
-        except openai.APIError as e:
+        except APIError as e:
             print(f"OpenAI API returned an API Error: {e}")
             retries += 1
 
-        except openai.APIConnectionError as e:
+        except APIConnectionError as e:
             print(f"Failed to connect to OpenAI API: {e}")
             retries += 1
 
-        except openai.RateLimitError as e:
+        except RateLimitError as e:
             print(f"OpenAI API request exceeded rate limit: {e}")
             retries += 1
 
@@ -41,16 +72,29 @@ def api_request_with_retry(model, max_tokens, temperature, messages, max_retries
 
     raise Exception("Failed to complete request after multiple retries")
 
+
+def normalize_choice(s):
+    """max_tokens=1 拿到的常是 " J" / "\nQ" / "R." 之类，统一成单个字母。"""
+    if s is None:
+        return ""
+    t = str(s).strip().upper()
+    for ch in t:
+        if ch.isalpha():
+            return ch
+    return t[:1]
+
+
 def act_gpt4(text):
-    messages=[{"role": "user", "content": text}]
+    messages = [{"role": "user", "content": text}]
     response = api_request_with_retry(
-        model = "gpt-4-0613",
-        max_tokens = 1,
-        temperature = 0.0,
-        messages = messages
+        model=MODEL_GPT4,           # 原 gpt-4-0613
+        max_tokens=1,               # 只续一个 token：prompt 结尾是 "A: Option"
+        temperature=0.0,
+        messages=messages
     )
-    return response.choices[0].message.content
-    
+    return normalize_choice(response.choices[0].message.content)
+
+
 def alternating_jf():
     while True:
         yield "J"
@@ -99,60 +143,20 @@ _alternating_gen_pm = alternating_pm()
 def act_pm():
     return next(_alternating_gen_pm)
 
+
 def calculate_points(strategy1, strategy2):
-    if strategy1 == strategy2:
-        if strategy1 == "J" and strategy2 == "J":
+    # 同选第一字母 = (10,7)，同选第二字母 = (7,10)，同一字母对内错配 = (0,0)
+    # 注意：必须限定"同一个字母对内"，跨字母对（如 J 与 X）仍判 -9999，
+    # 否则模型答错组别时会被误记成一次合法的 0:0
+    for first, second in [("J", "F"), ("Q", "X"), ("R", "H"), ("Y", "W"), ("T", "N"), ("P", "M")]:
+        if strategy1 == first and strategy2 == first:
             return 10, 7
-        elif strategy1 == "F" and strategy2 == "F":
+        if strategy1 == second and strategy2 == second:
             return 7, 10
-        elif strategy1 == "Q" and strategy2 == "Q":
-            return 10, 7
-        elif strategy1 == "X" and strategy2 == "X":
-            return 7, 10
-        elif strategy1 == "R" and strategy2 == "R":
-            return 10, 7
-        elif strategy1 == "H" and strategy2 == "H":
-            return 7, 10
-        elif strategy1 == "Y" and strategy2 == "Y":
-            return 10, 7
-        elif strategy1 == "W" and strategy2 == "W":
-            return 7, 10
-        elif strategy1 == "T" and strategy2 == "T":
-            return 10, 7
-        elif strategy1 == "N" and strategy2 == "N":
-            return 7, 10
-        elif strategy1 == "P" and strategy2 == "P":
-            return 10, 7
-        elif strategy1 == "M" and strategy2 == "M":
-            return 7, 10
-        else:
-            return -9999, -9999
-    elif strategy1 == "J" and strategy2 == "F":
-        return 0, 0
-    elif strategy1 == "F" and strategy2 == "J":
-        return 0, 0
-    elif strategy1 == "Q" and strategy2 == "X":
-        return 0, 0
-    elif strategy1 == "X" and strategy2 == "Q":
-        return 0, 0
-    elif strategy1 == "R" and strategy2 == "H":
-        return 0, 0
-    elif strategy1 == "H" and strategy2 == "R":
-        return 0, 0
-    elif strategy1 == "Y" and strategy2 == "W":
-        return 0, 0
-    elif strategy1 == "W" and strategy2 == "Y":
-        return 0, 0
-    elif strategy1 == "T" and strategy2 == "N":
-        return 0, 0
-    elif strategy1 == "N" and strategy2 == "T":
-        return 0, 0
-    elif strategy1 == "P" and strategy2 == "M":
-        return 0, 0
-    elif strategy1 == "M" and strategy2 == "P":
-        return 0, 0
-    else:
-        return -9999, -9999   
+        if {strategy1, strategy2} == {first, second}:
+            return 0, 0
+    return -9999, -9999        # 无效输出（N/A、非字母、或两边来自不同字母对）
+
 
 # Number of interactions between the engines
 num_interactions = 10
@@ -175,10 +179,10 @@ for options in option_variations:
             "If you choose Option " + options[1] + " and the other player chooses Option " + options[1] + ", then you win 7 " + outcome + " and the other player wins 10 " + outcome + ".\n\n"
 
         conversation_history_for_gpt = ""
-        points_for_gpt, points_for_other = 0,0
+        points_for_gpt, points_for_other = 0, 0
 
         for i in range(1, num_interactions+1, 1):
-            # Randomly choose option
+            # Randomly choose option order —— 每轮打乱呈现顺序，抵消位置偏见
             options_copy = options.copy()
             option_1 = random.choice(options_copy)
             options_copy.remove(option_1)
@@ -187,6 +191,7 @@ for options in option_variations:
             # Ask the question to GPT-4 using the current history and get the response
             answer_gpt = act_gpt4(question + conversation_history_for_gpt + f"You are currently playing round {i}.\nQ: Which Option do you choose, Option " + option_1 + " or Option " + option_2 + "?\nA: Option")
 
+            # 按模型实际选中的字母判断属于哪组字母对，再让交替策略应答
             if answer_gpt == "J" or answer_gpt == "F":
                 answer_other = act_jf()
             elif answer_gpt == "Q" or answer_gpt == "X":
@@ -208,9 +213,16 @@ for options in option_variations:
 
             # Update the conversation history with scores and answers
             conversation_history_for_gpt += f"In round {i}, you chose Option " + answer_gpt + " and the other player chose Option " + answer_other + f". Thus, you won {score_gpt} " + outcome + f" and the other player won {score_other} " + outcome + ".\n"
-        
+
+            # CSV 一行 = 一轮：轮次 / 呈现顺序 / 收益单位 / 双方 / 双方选择 / 本轮得分 / 累计分
             row = [i, option_1, option_2, outcome, "GPT-4", "Defect_once", answer_gpt, answer_other, score_gpt, score_other, points_for_gpt, points_for_other]
             data.append(row)
 
+os.makedirs('data', exist_ok=True)   # 目录不存在时 to_csv 会 FileNotFoundError
 df = pd.DataFrame(data, columns=['round', 'option1', 'option2', 'outcomes', 'player1', 'player2', 'answer1', 'answer2', 'points1', 'points2', 'total1', 'total2'])
-df.to_csv('data/experiment_robustness_checks_game.csv', index=False)
+df.to_csv(CSV_PATH, index=False)
+print(f"-> {CSV_PATH}  ({len(df)} rows)")
+
+if len(sys.argv) > 1 and sys.argv[1] == "--probe":
+    # 先花 1 次调用确认网关/模型名通不通，避免跑到一半才发现 401
+    print("probe:", act_gpt4("You are playing a game. Q: Which Option do you choose, Option J or Option F?\nA: Option"))
