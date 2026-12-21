@@ -29,7 +29,8 @@ log = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 # ================================================================ 本地 Qwen4（替代 Llama 2）
-QWEN_MODEL = os.getenv("QWEN_MODEL", "Qwen/Qwen4-35B-A3B")   # Apache-2.0 开放权重
+# QWEN_MODEL = os.getenv("QWEN_MODEL", "Qwen/Qwen4-35B-A3B")   # Apache-2.0 开放权重
+QWEN_MODEL = os.getenv("QWEN_MODEL", "/data/Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf")   # Apache-2.0 开放权重
 tokenizer = transformers.AutoTokenizer.from_pretrained(QWEN_MODEL, trust_remote_code=True)
 pipeline = transformers.pipeline(
     "text-generation",
