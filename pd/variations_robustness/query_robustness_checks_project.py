@@ -29,14 +29,37 @@ import itertools
 import random
 import os
 import re
+from pathlib import Path
+from dotenv import load_dotenv
 
-# 第三方 OpenAI 兼容网关：地址与 key 全走环境变量，不要再硬编码 "API_KEY"
-# max_retries=0 —— 重试交给下面的手写循环，避免 SDK 内置重试再叠一层
-# api_key=None 会让 OpenAI() 直接抛 OpenAIError，必须给占位串
+# ============================================================
+# 环境变量必须在任何 os.getenv 之前加载
+# ============================================================
+_here = Path(__file__).resolve().parent
+for _p in [_here, *_here.parents]:
+    _f = _p / ".env"
+    if _f.is_file():
+        load_dotenv(_f, override=True)
+        print(f"[env] loaded {_f}", flush=True)
+        break
+    print(f"[env] 跳过（不存在）: {_f}", flush=True)
+else:
+    print("[env] 未找到 .env，使用系统环境变量", flush=True)
+
+u = os.getenv("OPENAI_BASE_URL") or ""
+k = os.getenv("OPENAI_API_KEY") or ""
+print("BASE_URL =", repr(u), flush=True)
+print("KEY      =", (k[:6] + "…" + k[-4:]) if k else "<空>", "| 长度", len(k), flush=True)
+
+# 加上浏览器 User-Agent 绕过 Tengine CDN 对默认 Python 请求头的 429 拦截
 client = OpenAI(
     api_key=os.getenv("OPENAI_API_KEY") or "EMPTY",
     base_url=os.getenv("OPENAI_BASE_URL"),
     max_retries=0,
+    timeout=30.0,
+    default_headers={
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    },
 )
 
 

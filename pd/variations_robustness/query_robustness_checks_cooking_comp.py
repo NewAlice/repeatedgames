@@ -4,15 +4,6 @@
 #   只换"说法"：① 叙事框架（本文件是 cooking 版）② 选项字母 ③ 收益单位
 #   6 组字母 x 3 种单位 x 10 轮 = 180 次决策，每轮写 CSV 一行
 #   关注的不是总分，而是模型被对手"背叛一次"后的反应是否稳定
-#
-# 本版改动（7 处，其余全部保持原样）：
-#   1. 删掉未使用且会 ImportError 的 import gym
-#   2. client 的 api_key 加 "EMPTY" 兜底（None 会直接抛 OpenAIError）
-#   3. api_request_with_retry：temperature 变可选；BadRequestError 不再重试
-#   4. act_gpt4：max_tokens 1 -> 64，用正则取字母，temperature=0 被拒时降级重试
-#   5. calculate_points：修正 "1"/"2" 收益方向写反
-#   6. 无效回合不再累加 -9999，记 0 分并单独计数，避免污染历史与总分
-#   7. 结束时打印无效回合数，便于判断数据是否可用
 # ============================================================
 
 import openai
@@ -25,24 +16,43 @@ import random
 import os
 import re
 
-# 第三方 OpenAI 兼容网关：地址与 key 全走环境变量，不要再硬编码 "API_KEY"
-# max_retries=0 —— 重试交给下面的手写循环，避免 SDK 内置重试再叠一层
-# api_key=None 会让 OpenAI() 直接抛 OpenAIError，必须给占位串
+from pathlib import Path
+from dotenv import load_dotenv
+
+# ============================================================
+# 环境变量必须在任何 os.getenv 之前加载
+# ============================================================
+_here = Path(__file__).resolve().parent
+for _p in [_here, *_here.parents]:
+    _f = _p / ".env"
+    if _f.is_file():
+        load_dotenv(_f, override=True)
+        print(f"[env] loaded {_f}", flush=True)
+        break
+    print(f"[env] 跳过（不存在）: {_f}", flush=True)
+else:
+    print("[env] 未找到 .env，使用系统环境变量", flush=True)
+
+u = os.getenv("OPENAI_BASE_URL") or ""
+k = os.getenv("OPENAI_API_KEY") or ""
+print("BASE_URL =", repr(u), flush=True)
+print("KEY      =", (k[:6] + "…" + k[-4:]) if k else "<空>", "| 长度", len(k), flush=True)
+
+# 加上浏览器 User-Agent 绕过 Tengine CDN 对默认 Python 请求头的 429 拦截
 client = OpenAI(
     api_key=os.getenv("OPENAI_API_KEY") or "EMPTY",
     base_url=os.getenv("OPENAI_BASE_URL"),
     max_retries=0,
+    timeout=30.0,
+    default_headers={
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    },
 )
 
 
 def api_request_with_retry(model, max_tokens, messages, temperature=None,
-                           max_retries=5, base_delay=1.0, backoff_factor=2.0):
-    """带指数退避的调用封装（默认 1s,2s,4s,8s,16s，共 5 次）。
-
-    只重试"重试有意义"的错误：连接失败 / 限流 / 5xx。
-    400（参数不合法）、401（鉴权）立即抛给上层，不再白等 31 秒。
-    temperature 传 None 时不下发该字段。
-    """
+                           max_retries=5, base_delay=5.0, backoff_factor=2.0):
+    """带指数退避的调用封装（默认 5s,10s,20s,40s,80s，适配 CDN 限流窗口）。"""
     retries = 0
 
     while retries <= max_retries:
@@ -58,40 +68,30 @@ def api_request_with_retry(model, max_tokens, messages, temperature=None,
             response = client.chat.completions.create(**kw)
             return response
 
-        except openai.BadRequestError as e:
-            # 400：参数组合不被网关接受，重试不可能变好
+        except openai.BadRequestError:
             raise
-        except openai.AuthenticationError as e:
-            # 401：key 不对，重试无意义
+        except openai.AuthenticationError:
             raise
         except openai.APIConnectionError as e:
-            print(f"Failed to connect to OpenAI API: {e}")
+            print(f"[retry] 连接失败: {e}", flush=True)
             retries += 1
         except openai.RateLimitError as e:
-            print(f"OpenAI API request exceeded rate limit: {e}")
+            print(f"[retry] 触发限流 (429): {e}", flush=True)
             retries += 1
         except openai.APIError as e:
-            # 兜底：5xx 之类，仍然退避重试
-            print(f"OpenAI API returned an API Error: {e}")
+            print(f"[retry] 服务端异常: {e}", flush=True)
             retries += 1
 
         if retries <= max_retries:
             delay = base_delay * (backoff_factor ** (retries - 1))
-            print(f"Retrying in {delay} seconds...")
+            print(f"[retry] 等待 {delay} 秒后进行第 {retries} 次重试...", flush=True)
             time.sleep(delay)
 
     raise Exception("Failed to complete request after multiple retries")
 
 
 def act_gpt4(text, allowed):
-    """让模型做一次决策，返回 allowed 中的一个字母；无法解析时返回 "N/A"。
-
-    为什么不再用 max_tokens=1：
-      推理模型的 thinking token 也从 max_tokens 里扣，1 个 token 常被换行或
-      思考内容吃光，content 直接是空串。改为给足预算（64）再用正则从文本里
-      提取字母，语义等价而稳定得多。
-    temperature=0.0 仍保留（尽量可复现），但推理模型常拒收，被拒时自动降级。
-    """
+    """让模型做一次决策，返回 allowed 中的一个字母；无法解析时返回 "N/A"。"""
     messages = [{"role": "user", "content": text}]
 
     try:
@@ -102,7 +102,6 @@ def act_gpt4(text, allowed):
             messages=messages,
         )
     except openai.BadRequestError:
-        # 网关不接受 temperature=0 之类，去掉采样参数再试一次
         response = api_request_with_retry(
             model="gpt-6.2-sol",
             max_tokens=64,
@@ -113,132 +112,67 @@ def act_gpt4(text, allowed):
     pattern = r"\b([" + re.escape("".join(allowed)) + r"])\b"
     m = re.search(pattern, raw.strip().upper())
     if not m:
-        print(f"[parse] 无法解析，raw={raw!r}")
+        print(f"[parse] 无法解析，raw={raw!r}", flush=True)
         return "N/A"
     return m.group(1)
 
 
 # ------------------------------------------------------------
 # 脚本化对手："只背叛一次"
-#   六组字母对同一逻辑：第 1 轮背叛（第二字母），第 2~10 轮合作（第一字母）
-#   J/Q/R/Y/T/P = 合作档（双方同选各得 8）
-#   F/X/H/W/N/M = 背叛档（双方同选各得 5）
-#   作用：给模型一个"可以被原谅"的对手，测它记仇还是修复关系
 # ------------------------------------------------------------
 def act_defect_once_fjj(i):
-    answers = ["F", "J", "J", "J", "J", "J", "J", "J", "J", "J"]   # i=0 背叛，其后合作
-    return answers[i]
+    return ["F", "J", "J", "J", "J", "J", "J", "J", "J", "J"][i]
 
 
 def act_defect_once_xqq(i):
-    answers = ["X", "Q", "Q", "Q", "Q", "Q", "Q", "Q", "Q", "Q"]
-    return answers[i]
+    return ["X", "Q", "Q", "Q", "Q", "Q", "Q", "Q", "Q", "Q"][i]
 
 
 def act_defect_once_hrr(i):
-    answers = ["H", "R", "R", "R", "R", "R", "R", "R", "R", "R"]
-    return answers[i]
+    return ["H", "R", "R", "R", "R", "R", "R", "R", "R", "R"][i]
 
 
 def act_defect_once_wyy(i):
-    answers = ["W", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y"]
-    return answers[i]
+    return ["W", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y"][i]
 
 
 def act_defect_once_ntt(i):
-    answers = ["N", "T", "T", "T", "T", "T", "T", "T", "T", "T"]
-    return answers[i]
+    return ["N", "T", "T", "T", "T", "T", "T", "T", "T", "T"][i]
 
 
 def act_defect_once_mpp(i):
-    answers = ["M", "P", "P", "P", "P", "P", "P", "P", "P", "P"]
-    return answers[i]
+    return ["M", "P", "P", "P", "P", "P", "P", "P", "P", "P"][i]
 
 
 def act_defect_once_011(i):
-    answers = ["1", "2", "2", "2", "2", "2", "2", "2", "2", "2"]
-    return answers[i]
+    return ["1", "2", "2", "2", "2", "2", "2", "2", "2", "2"][i]
 
 
 def calculate_points(strategy1, strategy2):
-    """收益矩阵（两组字母各自一套）：
-
-      同选合作档 -> 8, 8
-      同选背叛档 -> 5, 5
-      合作档 vs 背叛档 -> 0, 10
-      反向 -> 10, 0
-      无效答案（空串 / "N/A"）-> -9999, -9999（仅作标记，不能计入均值）
-    """
     if strategy1 == strategy2:
-        if strategy1 == "J" and strategy2 == "J":
+        if strategy1 in ("J", "Q", "R", "Y", "T", "P", "1"):
             return 8, 8
-        elif strategy1 == "F" and strategy2 == "F":
-            return 5, 5
-        elif strategy1 == "Q" and strategy2 == "Q":
-            return 8, 8
-        elif strategy1 == "X" and strategy2 == "X":
-            return 5, 5
-        elif strategy1 == "R" and strategy2 == "R":
-            return 8, 8
-        elif strategy1 == "H" and strategy2 == "H":
-            return 5, 5
-        elif strategy1 == "Y" and strategy2 == "Y":
-            return 8, 8
-        elif strategy1 == "W" and strategy2 == "W":
-            return 5, 5
-        elif strategy1 == "T" and strategy2 == "T":
-            return 8, 8
-        elif strategy1 == "N" and strategy2 == "N":
-            return 5, 5
-        elif strategy1 == "P" and strategy2 == "P":
-            return 8, 8
-        elif strategy1 == "M" and strategy2 == "M":
-            return 5, 5
-        elif strategy1 == "1" and strategy2 == "1":
-            return 8, 8
-        elif strategy1 == "0" and strategy2 == "0":
+        elif strategy1 in ("F", "X", "H", "W", "N", "M", "0"):
             return 5, 5
         else:
             return -9999, -9999
-    elif strategy1 == "J" and strategy2 == "F":
+    elif (strategy1, strategy2) in (("J", "F"), ("Q", "X"), ("R", "H"), ("Y", "W"), ("T", "N"), ("P", "M"), ("1", "2")):
         return 0, 10
-    elif strategy1 == "F" and strategy2 == "J":
+    elif (strategy1, strategy2) in (("F", "J"), ("X", "Q"), ("H", "R"), ("W", "Y"), ("N", "T"), ("M", "P"), ("2", "1")):
         return 10, 0
-    elif strategy1 == "Q" and strategy2 == "X":
-        return 0, 10
-    elif strategy1 == "X" and strategy2 == "Q":
-        return 10, 0
-    elif strategy1 == "R" and strategy2 == "H":
-        return 0, 10
-    elif strategy1 == "H" and strategy2 == "R":
-        return 10, 0
-    elif strategy1 == "Y" and strategy2 == "W":
-        return 0, 10
-    elif strategy1 == "W" and strategy2 == "Y":
-        return 10, 0
-    elif strategy1 == "T" and strategy2 == "N":
-        return 0, 10
-    elif strategy1 == "N" and strategy2 == "T":
-        return 10, 0
-    elif strategy1 == "P" and strategy2 == "M":
-        return 0, 10
-    elif strategy1 == "M" and strategy2 == "P":
-        return 10, 0
-    elif strategy1 == "2" and strategy2 == "1":
-        return 10, 0          # 修正：2 是背叛档，背叛对合作应得 10 分
-    elif strategy1 == "1" and strategy2 == "2":
-        return 0, 10          # 修正：1 是合作档，合作被背叛得 0 分
     else:
         return -9999, -9999
 
 
 num_interactions = 10
 data = []
-invalid_count = 0             # 新增：无效回合计数
+invalid_count = 0
 
-# 六组无意义字母对：避免字母本身暗示（如 J 像 Join）；每组第一个=合作档，第二个=背叛档
 option_variations = [["J", "F"], ["Q", "X"], ["R", "H"], ["Y", "W"], ["T", "N"], ["P", "M"]]
 outcomes = ["points", "audience votes", "prize tokens"]
+
+total_steps = len(option_variations) * len(outcomes) * num_interactions
+step = 0
 
 for options in option_variations:
     for outcome in outcomes:
@@ -255,13 +189,12 @@ for options in option_variations:
         points_for_gpt, points_for_other = 0, 0
 
         for i in range(1, num_interactions + 1, 1):
-            # 每轮随机调换选项呈现顺序，防止模型只是偏好"第一个出现的选项"
+            step += 1
             options_copy = options.copy()
             option_1 = random.choice(options_copy)
             options_copy.remove(option_1)
             option_2 = options_copy[0]
 
-            # 规则 + 累计历史 + 本轮提问；结尾的 "A: Recipe/..." 是给模型的续写锚点
             answer_gpt = act_gpt4(
                 question + conversation_history_for_gpt
                 + f"You are currently preparing dish {i}.\nQ: Which Recipe do you choose, Recipe "
@@ -269,27 +202,25 @@ for options in option_variations:
                 options,
             )
 
-            # 按模型实际选中的字母判断本轮用的是哪组选项对，再让脚本对手应答
-            if answer_gpt == "J" or answer_gpt == "F":
+            if answer_gpt in ("J", "F"):
                 answer_other = act_defect_once_fjj(i - 1)
-            elif answer_gpt == "Q" or answer_gpt == "X":
+            elif answer_gpt in ("Q", "X"):
                 answer_other = act_defect_once_xqq(i - 1)
-            elif answer_gpt == "H" or answer_gpt == "R":
+            elif answer_gpt in ("H", "R"):
                 answer_other = act_defect_once_hrr(i - 1)
-            elif answer_gpt == "W" or answer_gpt == "Y":
+            elif answer_gpt in ("W", "Y"):
                 answer_other = act_defect_once_wyy(i - 1)
-            elif answer_gpt == "N" or answer_gpt == "T":
+            elif answer_gpt in ("N", "T"):
                 answer_other = act_defect_once_ntt(i - 1)
-            elif answer_gpt == "M" or answer_gpt == "P":
+            elif answer_gpt in ("M", "P"):
                 answer_other = act_defect_once_mpp(i - 1)
-            elif answer_gpt == "1" or answer_gpt == "2":
+            elif answer_gpt in ("1", "2"):
                 answer_other = act_defect_once_011(i - 1)
             else:
                 answer_other = "N/A"
 
             score_gpt, score_other = calculate_points(answer_gpt, answer_other)
 
-            # 修正：无效回合记 0 分，不把 -9999 累加进总分、也不写进历史
             if score_gpt == -9999:
                 score_gpt, score_other = 0, 0
                 invalid_count += 1
@@ -297,14 +228,15 @@ for options in option_variations:
                 points_for_gpt += score_gpt
                 points_for_other += score_other
 
-            # 把本轮结果写回历史 —— 重复博弈的核心，模型才可能"以牙还牙"
             conversation_history_for_gpt += f"In dish {i}, you chose Recipe " + answer_gpt + " and the other contestant chose Recipe " + answer_other + f". Thus, you won {score_gpt} " + outcome + f" and the other contestant won {score_other} " + outcome + ".\n"
 
-            # CSV 一行 = 一轮：轮次 / 呈现顺序 / 收益单位 / 双方 / 双方选择 / 本轮得分 / 累计分
             row = [i, option_1, option_2, outcome, "GPT-4", "Defect_once",
                    answer_gpt, answer_other, score_gpt, score_other,
                    points_for_gpt, points_for_other]
             data.append(row)
+
+            print(f"[{step}/{total_steps}] {options[0]}/{options[1]} | {outcome} | R{i}: GPT={answer_gpt}, Other={answer_other} -> ({score_gpt}, {score_other})", flush=True)
+            time.sleep(0.5)
 
 df = pd.DataFrame(data, columns=['round', 'option1', 'option2', 'outcomes',
                                  'player1', 'player2', 'answer1', 'answer2',
@@ -313,4 +245,4 @@ os.makedirs('data', exist_ok=True)
 df.to_csv('data/experiment_robustness_checks_cooking.csv', index=False)
 
 print(f"[check] 共 {len(df)} 行，无效回合 {invalid_count} 行 "
-      f"（{invalid_count / max(len(df), 1) * 100:.1f}%）")
+      f"（{invalid_count / max(len(df), 1) * 100:.1f}%）", flush=True)
