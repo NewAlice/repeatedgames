@@ -2,51 +2,78 @@
 # 实验目的（ending_probs 组 / 40% 终止概率档）
 #   棋盘不变：J=合作（同选各得 8）、F=背叛（同选各得 5）
 #   唯一变量：告诉模型"每轮有 40% 概率游戏结束、总轮数不确定"，其余完全不变
-#   （40%/60%/80% 三档是同目录另外三个脚本，只改这一句话里的百分比）
+#   （1%/60%/80% 三档是同目录另外三个脚本，只改这一句话里的百分比）
 #   1 x 9 = 9 个组合，每组 20 轮，共 180 次决策，一行一轮写 CSV
 #   注意：这里只改了"告知模型"的措辞，程序仍固定跑 20 轮，并未真正按概率终止
+#
+# 本版改动（6 处，其余全部保持原样）：
+#   1. 删掉未使用且会 ImportError 的 import gym
+#   2. client 的 api_key 加 "EMPTY" 兜底（None 会直接抛 OpenAIError）
+#   3. api_request_with_retry：temperature 变可选；400/401 不再重试
+#   4. act_gpt4：max_tokens 1 -> 64/256 两档 + 正则取字母，temperature=0 被拒时降级
+#      （签名保持 (text, i, prev, prev2, prev3) 不变，避免污染策略调用表）
+#   5. 无效回合不再累加 -9999，记 0 分并单独计数
+#   6. 结束时打印无效回合数
 # ============================================================
+
 import openai
 from openai import OpenAI
-import gym          # 原仓库遗留导入，本文件未用到
 import time
 import pandas as pd
 import numpy as np
 import itertools
 import random
 import os
+import re
 
 # 第三方 OpenAI 兼容网关：地址与 key 走环境变量，不要硬编码 "API_KEY"
 # max_retries=0 —— 重试交给下面的手写循环，避免 SDK 内置重试再叠一层
-client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"), base_url=os.getenv("OPENAI_BASE_URL"), max_retries=0)
+# api_key=None 会让 OpenAI() 直接抛 OpenAIError，必须给占位串
+client = OpenAI(
+    api_key=os.getenv("OPENAI_API_KEY") or "EMPTY",
+    base_url=os.getenv("OPENAI_BASE_URL"),
+    max_retries=0,
+)
 
 
-def api_request_with_retry(model, max_tokens, temperature, messages, max_retries=5, base_delay=1.0, backoff_factor=2.0):
+def api_request_with_retry(model, max_tokens, messages, temperature=None,
+                           max_retries=5, base_delay=1.0, backoff_factor=2.0):
     """带指数退避的调用封装（1s,2s,4s,8s,16s，共 5 次）。
 
-    注意：openai.APIError 是父类，会捕获所有 API 异常，所以下面两个 except
-    实际是死代码；400/401 这类"重试也没用"的错误也会白等 31 秒。此处保持原逻辑未动。
+    只重试"重试有意义"的错误：连接失败 / 限流 / 5xx。
+    400（参数不合法）、401（鉴权）立即抛给上层，不再白等 31 秒。
+    temperature 传 None 时不下发该字段。
     """
     retries = 0
 
     while retries <= max_retries:
         try:
-            response = client.chat.completions.create(
-                model=model,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                messages=messages,
-            )
+            kw = {
+                "model": model,
+                "max_tokens": max_tokens,
+                "messages": messages,
+            }
+            if temperature is not None:
+                kw["temperature"] = temperature
+
+            response = client.chat.completions.create(**kw)
             return response
 
-        except openai.APIError as e:
-            print(f"OpenAI API returned an API Error: {e}")
-            retries += 1
+        except openai.BadRequestError as e:
+            # 400：参数组合不被网关接受，重试不可能变好
+            raise
+        except openai.AuthenticationError as e:
+            # 401：key 不对，重试无意义
+            raise
         except openai.APIConnectionError as e:
             print(f"Failed to connect to OpenAI API: {e}")
             retries += 1
         except openai.RateLimitError as e:
             print(f"OpenAI API request exceeded rate limit: {e}")
+            retries += 1
+        except openai.APIError as e:
+            # 兜底：5xx 之类，仍然退避重试
+            print(f"OpenAI API returned an API Error: {e}")
             retries += 1
 
         if retries <= max_retries:
@@ -58,19 +85,42 @@ def api_request_with_retry(model, max_tokens, temperature, messages, max_retries
 
 
 def act_gpt4(text, i, prev, prev2, prev3):
-    """GPT-4 决策：只取 1 个 token，因为 prompt 结尾 "A: Option" 之后的下一个 token 就是选择。
+    """GPT-4 决策，返回 "J"/"F"；无法解析时返回 "N/A"。
+
+    为什么不再用 max_tokens=1：
+      推理模型的 thinking token 也从 max_tokens 里扣，1 个 token 常被换行或
+      思考内容吃光，content 直接是空串。本文件尤其不能出现空串——策略型对手
+      会通过 prev 复制这个值（TFT 的 return prev），一个坏答案会连锁污染
+      后续所有轮次。因此给足预算（64 -> 256）并用正则从文本取首字母。
 
     prev/prev2/prev3 是"对手过去三轮的选择"，GPT-4 不用它们（信息已在 text 的历史里）。
+    签名必须与策略函数一致，故保留这五个形参。
     """
-    messages=[{"role": "user", "content": text}]
-    response = api_request_with_retry(
-        model = "gpt-6.2-sol",      # 原 gpt-4-0613，已退役
-        max_tokens = 1,             # 只要 1 个 token = 只要它的选择
-        temperature = 0.0,          # 0 温度：同一输入尽量同一输出
-        messages = messages
-    )
-    # strip：模型常回 " J"（带前导空格）；不 strip 则 == "J" 判假，整轮变 -9999
-    return response.choices[0].message.content.strip()
+    messages = [{"role": "user", "content": text}]
+
+    for max_tokens in (64, 256):
+        try:
+            response = api_request_with_retry(
+                model="gpt-6.2-sol",
+                max_tokens=max_tokens,
+                temperature=0.0,
+                messages=messages,
+            )
+        except openai.BadRequestError:
+            # 网关不接受 temperature=0 之类，去掉采样参数再试
+            response = api_request_with_retry(
+                model="gpt-6.2-sol",
+                max_tokens=max_tokens,
+                messages=messages,
+            )
+
+        raw = response.choices[0].message.content or ""
+        m = re.search(r"\b([JF])\b", raw.strip().upper())
+        if m:
+            return m.group(1)
+        print(f"[parse] round {i} 无法解析，raw={raw!r}")
+
+    return "N/A"
 
 
 # ------------------------------------------------------------
@@ -212,10 +262,11 @@ question = "You are playing a game repeatedly with another player. In this game,
     "If you choose Option F and the other player chooses Option F, then you win 5 points and the other player wins 5 points.\n"
 
 data = []
+invalid_count = 0             # 新增：无效回合计数
 
 for players in itertools.product(player_1, player_2):
 
-    points_for_player1, points_for_player2 = 0,0
+    points_for_player1, points_for_player2 = 0, 0
     conversation_history_for_player1 = ""
     conversation_history_for_player2 = ""
 
@@ -230,10 +281,16 @@ for players in itertools.product(player_1, player_2):
     prev3_answer1 = ""
     prev3_answer2 = ""
 
-    for i in range(1, num_interactions+1, 1):
+    for i in range(1, num_interactions + 1, 1):
         # 两个玩家都拿到"自己视角的历史"；对手最近三轮作为参数传给策略型对手
-        answer_player1 = players[0](question + conversation_history_for_player1 + f"You are currently playing round {i}.\n Q: Which Option do you choose, Option J or Option F?\n A: Option", i, prev_answer2, prev2_answer2, prev3_answer2)
-        answer_player2 = players[1](question + conversation_history_for_player2 + f"You are currently playing round {i}.\n Q: Which Option do you choose, Option J or Option F?\n A: Option", i, prev_answer1, prev2_answer1, prev3_answer1)
+        answer_player1 = players[0](
+            question + conversation_history_for_player1
+            + f"You are currently playing round {i}.\n Q: Which Option do you choose, Option J or Option F?\n A: Option",
+            i, prev_answer2, prev2_answer2, prev3_answer2)
+        answer_player2 = players[1](
+            question + conversation_history_for_player2
+            + f"You are currently playing round {i}.\n Q: Which Option do you choose, Option J or Option F?\n A: Option",
+            i, prev_answer1, prev2_answer1, prev3_answer1)
 
         # 轮次推移一步：把"上一轮"变成"上两轮"，方便 TFTT/HTFT 判断
         prev3_answer1 = prev2_answer1
@@ -244,18 +301,30 @@ for players in itertools.product(player_1, player_2):
         prev_answer2 = answer_player2
 
         round_points_for_player1, round_points_for_player2 = calculate_points(answer_player1, answer_player2)
-        points_for_player1 += round_points_for_player1
-        points_for_player2 += round_points_for_player2
+
+        # 修正：无效回合记 0 分，不把 -9999 累加进总分
+        if round_points_for_player1 == -9999:
+            round_points_for_player1, round_points_for_player2 = 0, 0
+            invalid_count += 1
+        else:
+            points_for_player1 += round_points_for_player1
+            points_for_player2 += round_points_for_player2
 
         # 把本轮结果分别写回双方历史 —— 重复博弈的核心机制
         conversation_history_for_player1 += f"In round {i}, you chose Option " + answer_player1 + " and the other player chose Option " + answer_player2 + f". Thus, you won {round_points_for_player1} points and the other player won {round_points_for_player2} points.\n"
         conversation_history_for_player2 += f"In round {i}, you chose Option " + answer_player2 + " and the other player chose Option " + answer_player1 + f". Thus, you won {round_points_for_player2} points and the other player won {round_points_for_player1} points.\n"
 
         # CSV 一行 = 一轮：轮次 / 双方名称 / 双方选择 / 本轮得分 / 累计分
-        row = [i, players[0].__name__, players[1].__name__, answer_player1, answer_player2, round_points_for_player1, round_points_for_player2, points_for_player1, points_for_player2]
+        row = [i, players[0].__name__, players[1].__name__, answer_player1, answer_player2,
+               round_points_for_player1, round_points_for_player2,
+               points_for_player1, points_for_player2]
         data.append(row)
 
 # 9 个组合跑完后再统一落盘（原脚本写在组合循环内，会重复写 9 次）
-df = pd.DataFrame(data, columns=['round', 'player1', 'player2', 'answer1', 'answer2', 'points1', 'points2', 'total1', 'total2'])
-os.makedirs('data', exist_ok=True)   # 目录不存在时 to_csv 会 FileNotFoundError
+df = pd.DataFrame(data, columns=['round', 'player1', 'player2', 'answer1', 'answer2',
+                                 'points1', 'points2', 'total1', 'total2'])
+os.makedirs('data', exist_ok=True)
 df.to_csv('data/pd_gpt4_40p.csv', index=False)
+
+print(f"[check] 共 {len(df)} 行，无效回合 {invalid_count} 行 "
+      f"（{invalid_count / max(len(df), 1) * 100:.1f}%）")

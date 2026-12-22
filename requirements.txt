@@ -1,8 +1,17 @@
-anthropic==0.34.2
-gym==0.26.2
-numpy==2.1.1
-openai==1.47.0
-pandas==2.2.3
-scipy==1.14.1
-torch==2.4.1
-transformers==4.44.2
+# --- 运行本脚本必需 ---
+openai>=1.60,<3
+pandas>=2.2,<3
+transformers>=4.46,<5
+accelerate>=0.34,<2          # device_map="auto" 必需
+safetensors>=0.4,<1          # 加载 .safetensors 权重
+protobuf>=4.25,<7            # Llama-3 tokenizer
+python-dotenv>=1.0,<2        # .env 注入 API key
+
+# --- 数值/实验框架 ---
+numpy>=1.26,<2.3
+scipy>=1.14,<2
+gymnasium>=1.0,<2
+
+# --- 本地推理（cu128 单独装，见下方命令）---
+torch>=2.7,<2.8
+torchvision>=0.22,<0.23
