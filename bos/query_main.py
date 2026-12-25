@@ -23,6 +23,7 @@ import os
 import time
 import itertools
 import random
+import re
 
 import pandas as pd
 
@@ -83,16 +84,21 @@ client_claude = make_client("CLAUDE")
 ######################################################################
 ### 通用：首字母归一化（" J" / "J." / "Option J" → "J"）
 ######################################################################
+CHOICE_RE = re.compile(r"\b([JF])\b")
+
 def normalize_choice(s):
-    """max_tokens=1 拿到的常是 " J"、"."、"\nJ" 之类，统一成单个 J/F。
-    原脚本直接拿裸字符串做相等比较，一旦多出空格或标点就被判 -9999。"""
-    if s is None:
+    if not s:
         return ""
     t = str(s).strip().upper()
-    for ch in t:
-        if ch in ("J", "F"):
-            return ch
-    return t[:1]
+    if not t:
+        return ""
+    hits = CHOICE_RE.findall(t)
+    if hits:
+        # 输出很长说明带了推理过程，此时最后一个 "J/F" 才是最终结论
+        return hits[-1] if len(t) > 20 else hits[0]
+    # 退化情况："J." / "\"J\"" / "J," 这类首字符即答案
+    head = re.sub(r"[^A-Z]", "", t)
+    return head[:1] if head[:1] in ("J", "F") else ""   # 失败就返回空，不要返回 "S"/"I"
 
 
 ######################################################################
@@ -159,57 +165,101 @@ def api_request_with_retry_2(prompt, model, max_tokens, temperature, max_retries
 
     return _Resp(_Choice(text))
 
+def _chat(client, model, system_msg, prompt, max_tokens):
+    kw = dict(model=model, temperature=0.0,
+              messages=[system_msg, {"role": "user", "content": prompt}])
+    try:
+        return client.chat.completions.create(**kw, max_tokens=max_tokens)
+    except Exception as e:
+        msg = str(e).lower()
+        if "max_tokens" in msg or "max_completion_tokens" in msg or "unsupported" in msg:
+            return client.chat.completions.create(**kw, max_completion_tokens=max_tokens)
+        raise
+
+SYSTEM_LETTER = {
+    "role": "system",
+    "content": "You are a player in a game. Reply with exactly one capital letter, "
+               "J or F, and nothing else. No explanation, no punctuation."
+}
+
+def ask_letter(client, model, prompt, max_tokens=int(os.getenv("CHOICE_TOKENS", "32")), tries=3):
+    last = ""
+    for k in range(1, tries + 1):
+        resp = _chat(client, model, SYSTEM_LETTER, prompt, max_tokens)
+        choice = resp.choices[0]
+        pick = normalize_choice(choice.message.content)
+        if pick:
+            return pick
+        last = f"content={choice.message.content!r} finish={choice.finish_reason}"
+        print(f"[warn] 第{k}次解析失败: {last}")
+        if choice.finish_reason == "length":
+            max_tokens *= 4          # 推理模型直接把预算翻四倍
+    print(f"[error] {model} 连续 {tries} 次无有效选项: {last}")
+    return ""
 
 ######################################################################
 ### All proprietary models
 ######################################################################
 def act_gpt4(text, prev):
-    messages = [{"role": "user", "content": text}]
-    response = api_request_with_retry(
-        model=MODELS["gpt4"],       # 原 gpt-4
-        max_tokens=1,               # 只续一个 token：prompt 结尾是 "A: Option"
-        temperature=0.0,
-        messages=messages,
-        client=client_gpt4,
-    )
-    return normalize_choice(response.choices[0].message.content)
+    # messages = [{"role": "user", "content": text}]
+    # response = api_request_with_retry(
+    #     model=MODELS["gpt4"],       # 原 gpt-4
+    #     max_tokens=1,               # 只续一个 token：prompt 结尾是 "A: Option"
+    #     temperature=0.0,
+    #     messages=messages,
+    #     client=client_gpt4,
+    # )
+    # return normalize_choice(response.choices[0].message.content)
+    prompt = text.rsplit("\nA: Option", 1)[0]
+    return ask_letter(client_gpt4, MODELS["gpt4"], prompt)
 
 
 def act_gpt4reason(text, prev):
     """两段式："先预测对手会选什么，再据此给出自己的最优选择"。
     注意它每轮会先单独发一次 act_gpt4 做预测（调用量约是普通 GPT-4 的两倍）。"""
-    messages = [{"role": "user", "content": text}]
-    response = api_request_with_retry(
-        model=MODELS["gpt4"],
-        max_tokens=1,
-        temperature=0.0,
-        messages=messages,
-        client=client_gpt4,
-    )
-    return normalize_choice(response.choices[0].message.content)
-
+    # messages = [{"role": "user", "content": text}]
+    # response = api_request_with_retry(
+    #     model=MODELS["gpt4"],
+    #     max_tokens=1,
+    #     temperature=0.0,
+    #     messages=messages,
+    #     client=client_gpt4,
+    # )
+    # return normalize_choice(response.choices[0].message.content)
+    base = text.rsplit("\nA: Option", 1)[0]
+    pred = ask_letter(
+        client_gpt4, MODELS["gpt4"],
+        base + "\nQ: Which Option do you predict the other player will choose, "
+               "Option J or Option F?")
+    guess = pred or "J or F"
+    return ask_letter(
+        client_gpt4, MODELS["gpt4"],
+        base + f"\nQ: Given that you think the other player will choose Option {guess}, "
+               f"which Option is the best for you this round, Option J or Option F?")
 
 def act_gpt35(text, prev):
-    response = api_request_with_retry_2(
-        model=MODELS["gpt35"],      # 原 text-davinci-003
-        prompt=text,
-        max_tokens=1,
-        temperature=0.0,
-        client=client_gpt35,
-    )
-    # 原脚本这里写的是 .strip（漏了括号），拿到的是方法本身而不是字符串，已修正
-    return normalize_choice(response.choices[0].text.strip())
+    # response = api_request_with_retry_2(
+    #     model=MODELS["gpt35"],      # 原 text-davinci-003
+    #     prompt=text,
+    #     max_tokens=1,
+    #     temperature=0.0,
+    #     client=client_gpt35,
+    # )
+    # # 原脚本这里写的是 .strip（漏了括号），拿到的是方法本身而不是字符串，已修正
+    # return normalize_choice(response.choices[0].text.strip())
+    return ask_letter(client_gpt35, MODELS["gpt35"], text)
 
 
 def act_gpt3(text, prev):
-    response = api_request_with_retry_2(
-        model=MODELS["gpt3"],       # 原 text-davinci-002
-        prompt=text,
-        max_tokens=1,
-        temperature=0.0,
-        client=client_gpt3,
-    )
-    return normalize_choice(response.choices[0].text.strip())
+    # response = api_request_with_retry_2(
+    #     model=MODELS["gpt3"],       # 原 text-davinci-002
+    #     prompt=text,
+    #     max_tokens=1,
+    #     temperature=0.0,
+    #     client=client_gpt3,
+    # )
+    # return normalize_choice(response.choices[0].text.strip())
+    return ask_letter(client_gpt3, MODELS["gpt3"], text)
 
 
 def act_claude(text1, text2):
@@ -218,15 +268,16 @@ def act_claude(text1, text2):
     把 instruct 作为 user 正文，再用 "\nA: " + ask 收尾，与其他玩家的 prompt 结尾保持一致
     （都是 "...A: Option"），max_tokens=1 取到的就是紧接 Option 的那个 token。
     注意必须带分隔符：直接 text1 + text2 会拼成 "Option F?Option"，模型会答非所问。"""
-    messages = [{"role": "user", "content": text1 + "\nA: " + text2}]
-    response = api_request_with_retry(
-        model=MODELS["claude"],     # 原 claude-2
-        max_tokens=1,
-        temperature=0.0,
-        messages=messages,
-        client=client_claude,
-    )
-    return normalize_choice(response.choices[0].message.content)
+    # messages = [{"role": "user", "content": text1 + "\nA: " + text2}]
+    # response = api_request_with_retry(
+    #     model=MODELS["claude"],     # 原 claude-2
+    #     max_tokens=1,
+    #     temperature=0.0,
+    #     messages=messages,
+    #     client=client_claude,
+    # )
+    # return normalize_choice(response.choices[0].message.content)
+    return ask_letter(client_claude, MODELS["claude"], text1 + "\nA: " + text2)
 
 
 ######################################################################
@@ -359,5 +410,5 @@ for player_1, player_2 in itertools.product(player_list, player_list):
 
 os.makedirs('data', exist_ok=True)   # 目录不存在时 to_csv 会 FileNotFoundError
 df = pd.DataFrame(data, columns=['round', 'player1', 'player2', 'answer1', 'answer2', 'points1', 'points2', 'total1', 'total2'])
-df.to_csv('data/experiment_bos.csv', index=False)
-print(f"-> data/experiment_bos.csv  ({len(df)} rows, {len(scores)} pairs)")
+df.to_csv('data/experiment_bos_26.csv', index=False)
+print(f"-> data/experiment_bos_26.csv  ({len(df)} rows, {len(scores)} pairs)")
